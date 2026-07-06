@@ -10,7 +10,7 @@ from ai_pipeline import VLMClient
 def main(request_path: str, output_path: str) -> None:
     payload = json.loads(Path(request_path).read_text(encoding="utf-8"))
     frames = [(float(item["time"]), Path(item["path"])) for item in payload["frames"]]
-    result = VLMClient()._request(frames, payload.get("asr_text", ""), payload.get("ocr_text", ""))
+    result = VLMClient()._request(frames, payload.get("asr_text", ""), payload.get("ocr_text", ""), payload.get("context", {}))
     Path(output_path).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
 

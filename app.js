@@ -14,6 +14,9 @@ async function api(path, options = {}) {
 }
 
 function esc(value = "") { const node = document.createElement("div"); node.textContent = value; return node.innerHTML; }
+const systemIssuePattern = /(?:OCR|ASR|VLM|语音识别|文字识别).{0,20}(?:不一致|不准确|错误|冲突|重复|缺失|失败|模糊|置信度|识别出|未识别)/i;
+function publicSummary(value = "") { return String(value).split(/(?<=[。！？；])\s*/).filter(sentence => sentence && !systemIssuePattern.test(sentence)).join("").trim(); }
+function publicTags(tags = []) { return tags.map(tag => String(tag).replace(/^#\s*/, "").trim()).filter((tag, index, all) => tag && !systemIssuePattern.test(tag) && !["ocr", "asr", "vlm", "识别错误", "识别问题"].includes(tag.toLowerCase()) && all.indexOf(tag) === index); }
 function formatTime(seconds = 0) { const n = Math.max(0, Math.floor(seconds)); const h = Math.floor(n / 3600); const m = Math.floor((n % 3600) / 60); const s = n % 60; return h ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`; }
 function parsingProgress(video) { return Math.max(1, Math.min(99, Number(video.analysis_progress) || 1)); }
 function libraryStatus(video) { if (video.status === "parsed") return '<span class="thumb-status parsed">● 已解析</span>'; if (video.status === "error") return '<span class="thumb-status error">! 解析失败</span>'; return `<span class="thumb-status parsing" title="${esc(video.status_info || "正在解析")}">◔ 解析中 ${parsingProgress(video)}%</span>`; }
@@ -151,7 +154,7 @@ async function loadVideos(silent = false) {
 
 function renderLibrary() {
   const query = state.query.toLowerCase();
-  const visible = state.videos.filter(v => (state.filter === "all" || v.status === state.filter) && (!query || `${v.title} ${(v.tags || []).join(" ")}`.toLowerCase().includes(query)));
+  const visible = state.videos.filter(v => (state.filter === "all" || v.status === state.filter) && (!query || `${v.title} ${publicTags(v.tags || []).join(" ")}`.toLowerCase().includes(query)));
   const parsedCount = state.videos.filter(v => v.status === "parsed").length, parsingCount = state.videos.filter(v => v.status === "parsing").length;
   $("#filters [data-filter='all']").textContent = "全部视频"; $("#filters [data-filter='parsed']").textContent = `已解析 (${parsedCount})`; $("#filters [data-filter='parsing']").textContent = `解析中 (${parsingCount})`;
   $("#video-grid").innerHTML = visible.length ? visible.map(v => {
@@ -159,7 +162,7 @@ function renderLibrary() {
     if (v.status === "error") primaryAction = `<button class="open-video" data-reanalyze="${v.id}" title="${esc(v.analysis_error || "解析失败")}">重新解析</button>`;
     else if (v.status === "parsed") primaryAction = `<button class="open-video" data-video="${v.id}">查看解析结果</button>`;
     else primaryAction = `<button class="open-video" disabled>${esc(v.status_info || "正在解析…")}</button>`;
-    return `<article class="video-card"><div class="thumb">${v.thumbnail_url ? `<img src="${v.thumbnail_url}" alt="${esc(v.title)} 的视频封面" loading="lazy">` : '<div class="thumb-fallback"></div>'}<button class="delete-video" data-delete-video="${v.id}" data-video-title="${esc(v.title)}" title="删除视频">⌫ 删除</button>${libraryStatus(v)}${v.duration ? `<span class="thumb-duration">${formatTime(v.duration)}</span>` : ""}</div><div class="video-info"><h3 title="${esc(v.title)}">${esc(v.title)}</h3><div>${(v.tags || []).slice(0, 3).map(t => `<span class="tag">${esc(t)}</span>`).join("")}</div><div class="video-actions">${primaryAction}</div></div></article>`;
+    return `<article class="video-card"><div class="thumb">${v.thumbnail_url ? `<img src="${v.thumbnail_url}" alt="${esc(v.title)} 的视频封面" loading="lazy">` : '<div class="thumb-fallback"></div>'}<button class="delete-video" data-delete-video="${v.id}" data-video-title="${esc(v.title)}" title="删除视频">⌫ 删除</button>${libraryStatus(v)}${v.duration ? `<span class="thumb-duration">${formatTime(v.duration)}</span>` : ""}</div><div class="video-info"><h3 title="${esc(v.title)}">${esc(v.title)}</h3><div>${publicTags(v.tags || []).slice(0, 3).map(t => `<span class="tag">${esc(t)}</span>`).join("")}</div><div class="video-actions">${primaryAction}</div></div></article>`;
   }).join("") : `<div class="empty">还没有符合条件的视频<br><button class="primary" data-upload style="margin-top:14px">上传第一个视频</button></div>`;
 }
 
@@ -183,8 +186,8 @@ async function openVideo(id, at = null) {
     const video = await api(`/api/videos/${id}`);
     if (video.status !== "parsed") return toast("视频还在解析中，请稍候");
     state.video = video; state.selectedSegment = video.analysis.chapters[0]?.segments[0] || null; state.selectedChapterId = video.analysis.chapters[0]?.id || null;
-    $("#player").src = video.url; $("#summary").textContent = video.analysis.summary;
-    $("#tags").innerHTML = video.analysis.tags.map(t => `<span class="related-tag"># ${esc(t)}</span>`).join("");
+    $("#player").src = video.url; $("#summary").textContent = publicSummary(video.analysis.summary) || "暂无可展示的视频内容摘要。";
+    $("#tags").innerHTML = publicTags(video.analysis.tags).map(t => `<span class="related-tag"># ${esc(t)}</span>`).join("");
     navigate("detail"); renderAnalysis();
     if (at !== null) seek(at);
   } catch (e) { toast(e.message); }

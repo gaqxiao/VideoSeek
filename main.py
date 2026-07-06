@@ -6,7 +6,6 @@ import shutil
 import sqlite3
 import subprocess
 import threading
-import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -501,6 +500,20 @@ def delete_session(session_id: str):
 
 @app.post("/api/sessions/{session_id}/ask")
 def ask(session_id: str, req: AskRequest):
+    hits, metadata, fallback = _prepare_answer(session_id, req)
+    answer = fallback
+    if hits and _analyzer.deepseek.enabled:
+        try:
+            generated = "".join(_analyzer.deepseek.stream_answer(req.question, hits)).strip()
+            if generated:
+                answer = generated
+        except Exception:
+            pass
+    _persist_exchange(session_id, req.question, answer, metadata)
+    return {"answer": answer, **metadata}
+
+
+def _prepare_answer(session_id: str, req: AskRequest) -> tuple[list[dict], dict, str]:
     with db() as conn:
         session = conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
         if not session: raise HTTPException(404, "对话不存在")
@@ -509,51 +522,32 @@ def ask(session_id: str, req: AskRequest):
         if req.video_ids:
             query += f" AND id IN ({','.join('?' for _ in req.video_ids)})"; args = req.video_ids
         videos = conn.execute(query + " ORDER BY parsed_at DESC", args).fetchall()
-    real_result = semantic_search(req.question, [dict(video) for video in videos], ANALYSIS, _analyzer.deepseek)
-    real_hits = real_result["hits"]
-    if real_hits:
-        video_urls = {video["id"]: f"/media/{video['stored_name']}" for video in videos}
-        answer = real_result["answer"]
-        steps = [step for step in real_result["steps"] if step]
-        clips = [{
-            "video_id": hit["video_id"],
-            "video_url": video_urls.get(hit["video_id"], ""),
-            "thumbnail_url": f"/thumbnails/{hit['video_id']}.jpg",
-            "start_time": hit["start"], "end_time": hit["end"],
-        } for hit in real_hits]
-        related = real_result["related_questions"][:3]
-        metadata = {"clips": clips, "steps": steps, "related_questions": related, "retrieval_mode": "real-semantic"}
-    else:
-        # Compatibility fallback for legacy Mock videos that have not been re-analyzed.
-        keywords = [x for x in re.findall(r"[\w\u4e00-\u9fff]+", req.question.lower()) if len(x) > 1]
-        keywords += [term for term in ("创建", "项目", "导入", "格式", "性能", "优化", "问题", "配置") if term in req.question]
-        scored = []
-        for v in videos:
-            analysis = json.loads(v["analysis"])
-            for chapter in analysis["chapters"]:
-                for seg in chapter["segments"]:
-                    text = f"{seg['title']} {seg['summary']} {seg['subtitle']}".lower()
-                    scored.append((sum(1 for key in keywords if key in text), v, seg))
-        scored.sort(key=lambda item: item[0], reverse=True)
-        hits = scored[:3] if scored else []
-        if hits:
-            best = hits[0][2]
-            steps = [segment["summary"] for _, _, segment in hits]
-            answer = f"在视频中，讲师从「{best['title']}」开始详细说明。{best['summary']}"
-        else:
-            steps, answer = [], "当前还没有可检索的视频，请先上传并完成真实解析。"
-        clips = [{"video_id": v["id"], "video_url": f"/media/{v['stored_name']}", "thumbnail_url": f"/thumbnails/{v['id']}.jpg", "start_time": segment["start_time"], "end_time": segment["end_time"]} for _, v, segment in hits]
-        related = ["请总结相关片段", "还有哪些相关内容？", "画面文字中提到了什么？"]
-        metadata = {"clips": clips, "steps": steps, "related_questions": related, "retrieval_mode": "legacy-mock"}
+    result = semantic_search(req.question, [dict(video) for video in videos], ANALYSIS, top_k=5)
+    hits = result["hits"]
+    video_urls = {video["id"]: f"/media/{video['stored_name']}" for video in videos}
+    clips = [{
+        "video_id": hit["video_id"], "video_url": video_urls.get(hit["video_id"], ""),
+        "thumbnail_url": f"/thumbnails/{hit['video_id']}.jpg",
+        "start_time": hit["start"], "end_time": hit["end"],
+    } for hit in hits]
+    metadata = {
+        "clips": clips, "steps": [step for step in result["steps"] if step],
+        "related_questions": result["related_questions"][:3],
+        "retrieval_mode": "local-hybrid+deepseek-stream" if hits else "local-hybrid",
+    }
+    fallback = result["answer"] if not hits else f"找到与问题相关的视频内容：{hits[0].get('summary') or hits[0].get('text', '')[:160]}"
+    return hits, metadata, fallback
+
+
+def _persist_exchange(session_id: str, question: str, answer: str, metadata: dict) -> None:
     ts = now()
     with db() as conn:
-        conn.execute("INSERT INTO messages(session_id,role,content,metadata,created_at) VALUES (?,?,?,?,?)", (session_id, "user", req.question, "{}", ts))
+        conn.execute("INSERT INTO messages(session_id,role,content,metadata,created_at) VALUES (?,?,?,?,?)", (session_id, "user", question, "{}", ts))
         conn.execute("INSERT INTO messages(session_id,role,content,metadata,created_at) VALUES (?,?,?,?,?)", (session_id, "assistant", answer, json.dumps(metadata, ensure_ascii=False), ts))
         count = conn.execute("SELECT COUNT(*) FROM messages WHERE session_id=?", (session_id,)).fetchone()[0]
         if count <= 2:
-            conn.execute("UPDATE sessions SET title=?,updated_at=? WHERE id=?", (req.question[:32], ts, session_id))
+            conn.execute("UPDATE sessions SET title=?,updated_at=? WHERE id=?", (question[:32], ts, session_id))
         else: conn.execute("UPDATE sessions SET updated_at=? WHERE id=?", (ts, session_id))
-    return {"answer": answer, **metadata}
 
 
 def _stream_event(event: dict) -> str:
@@ -562,17 +556,26 @@ def _stream_event(event: dict) -> str:
 
 @app.post("/api/sessions/{session_id}/ask/stream")
 def ask_stream(session_id: str, req: AskRequest):
-    """Stream retrieval state, answer text and final evidence as NDJSON."""
+    """Forward the single DeepSeek call as real NDJSON token deltas."""
     def generate():
         yield _stream_event({"type": "status"})
         try:
-            result = ask(session_id, req)
-            answer = result.pop("answer")
+            hits, metadata, fallback = _prepare_answer(session_id, req)
             yield _stream_event({"type": "start"})
-            for offset in range(0, len(answer), 2):
-                yield _stream_event({"type": "delta", "content": answer[offset:offset + 2]})
-                time.sleep(0.025)
-            yield _stream_event({"type": "done", "metadata": result})
+            parts = []
+            if hits and _analyzer.deepseek.enabled:
+                try:
+                    for delta in _analyzer.deepseek.stream_answer(req.question, hits):
+                        parts.append(delta)
+                        yield _stream_event({"type": "delta", "content": delta})
+                except Exception:
+                    pass
+            if not parts:
+                parts = [fallback]
+                yield _stream_event({"type": "delta", "content": fallback})
+            answer = "".join(parts).strip()
+            _persist_exchange(session_id, req.question, answer, metadata)
+            yield _stream_event({"type": "done", "metadata": metadata})
         except HTTPException as exc:
             yield _stream_event({"type": "error", "content": str(exc.detail)})
         except Exception as exc:
