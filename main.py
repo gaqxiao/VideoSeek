@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 import shutil
 import sqlite3
 import subprocess
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,17 +14,22 @@ from typing import Literal
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from dotenv import load_dotenv
+
+from ai_pipeline import DeepSeekClient, RealVideoAnalyzer, semantic_search
 
 BASE = Path(__file__).resolve().parent
+load_dotenv(BASE / ".env")
 DATA = BASE / "data"
 UPLOADS = DATA / "uploads"
 EXPORTS = DATA / "exports"
 THUMBNAILS = DATA / "thumbnails"
+ANALYSIS = DATA / "analysis"
 DB = DATA / "videoseek.db"
-for folder in (DATA, UPLOADS, EXPORTS, THUMBNAILS):
+for folder in (DATA, UPLOADS, EXPORTS, THUMBNAILS, ANALYSIS):
     folder.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="VideoSeek Local Demo", version="1.0.0")
@@ -89,7 +95,9 @@ def init_db() -> None:
               id TEXT PRIMARY KEY, title TEXT NOT NULL, original_name TEXT NOT NULL,
               stored_name TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL,
               parsed_at TEXT, analysis TEXT, duration REAL NOT NULL DEFAULT 0,
-              session_id TEXT
+              session_id TEXT, analysis_stage TEXT NOT NULL DEFAULT 'queued',
+              analysis_progress INTEGER NOT NULL DEFAULT 0, status_info TEXT,
+              analysis_error TEXT, analysis_mode TEXT NOT NULL DEFAULT 'mock'
             );
             CREATE TABLE IF NOT EXISTS sessions (
               id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -106,6 +114,16 @@ def init_db() -> None:
             conn.execute("ALTER TABLE videos ADD COLUMN duration REAL NOT NULL DEFAULT 0")
         if "session_id" not in columns:
             conn.execute("ALTER TABLE videos ADD COLUMN session_id TEXT")
+        migrations = {
+            "analysis_stage": "TEXT NOT NULL DEFAULT 'queued'",
+            "analysis_progress": "INTEGER NOT NULL DEFAULT 0",
+            "status_info": "TEXT",
+            "analysis_error": "TEXT",
+            "analysis_mode": "TEXT NOT NULL DEFAULT 'mock'",
+        }
+        for column, definition in migrations.items():
+            if column not in columns:
+                conn.execute(f"ALTER TABLE videos ADD COLUMN {column} {definition}")
         for row in conn.execute("SELECT id,stored_name,duration FROM videos").fetchall():
             duration = row["duration"] or probe_duration(UPLOADS / row["stored_name"])
             if duration:
@@ -159,24 +177,72 @@ def mock_analysis(title: str) -> dict:
 
 
 def finish_stale_analyses() -> None:
-    """Recover parsing jobs after a server restart; polling remains deterministic."""
-    with db() as conn:
-        rows = conn.execute("SELECT id,title,created_at FROM videos WHERE status='parsing'").fetchall()
-        current = datetime.now(timezone.utc)
-        for row in rows:
-            created = datetime.fromisoformat(row["created_at"])
-            if (current - created).total_seconds() >= 3:
-                conn.execute(
-                    "UPDATE videos SET status='parsed', parsed_at=?, analysis=? WHERE id=?",
-                    (now(), json.dumps(mock_analysis(row["title"]), ensure_ascii=False), row["id"]),
-                )
+    """Real jobs are long-running; polling must never replace them with Mock data."""
 
 
-async def finish_analysis(video_id: str, title: str) -> None:
-    await asyncio.sleep(3)
-    analysis = json.dumps(mock_analysis(title), ensure_ascii=False)
+_analyzer = RealVideoAnalyzer(ANALYSIS)
+_analysis_lock = threading.Lock()
+_cancelled_analyses: set[str] = set()
+_cancelled_lock = threading.Lock()
+
+
+class AnalysisCancelled(Exception):
+    """Raised at the next pipeline checkpoint after a parsing video is deleted."""
+
+
+def _is_analysis_cancelled(video_id: str) -> bool:
+    with _cancelled_lock:
+        return video_id in _cancelled_analyses
+
+
+def _analysis_progress(video_id: str, stage: str, progress: int, info: str | None) -> None:
+    if _is_analysis_cancelled(video_id):
+        raise AnalysisCancelled("视频已被删除，解析任务已取消")
     with db() as conn:
-        conn.execute("UPDATE videos SET status='parsed', parsed_at=?, analysis=? WHERE id=?", (now(), analysis, video_id))
+        cursor = conn.execute(
+            "UPDATE videos SET analysis_stage=?,analysis_progress=?,status_info=? WHERE id=?",
+            (stage, max(0, min(100, progress)), info, video_id),
+        )
+        if cursor.rowcount == 0:
+            raise AnalysisCancelled("视频记录已不存在，解析任务已取消")
+
+
+def finish_analysis(video_id: str, title: str, stored_path: str, duration: float) -> None:
+    try:
+        with _analysis_lock:
+            analysis = _analyzer.analyze(
+                video_id, title, Path(stored_path), duration,
+                lambda stage, progress, info=None: _analysis_progress(video_id, stage, progress, info),
+            )
+        with db() as conn:
+            conn.execute(
+                "UPDATE videos SET status='parsed',parsed_at=?,analysis=?,analysis_stage='completed',analysis_progress=100,status_info='真实 ASR/OCR 解析完成',analysis_error=NULL,analysis_mode='real' WHERE id=?",
+                (now(), json.dumps(analysis, ensure_ascii=False), video_id),
+            )
+    except AnalysisCancelled:
+        shutil.rmtree(ANALYSIS / video_id, ignore_errors=True)
+    except Exception as exc:
+        with db() as conn:
+            conn.execute(
+                "UPDATE videos SET status='error',analysis_stage='error',status_info='解析失败',analysis_error=? WHERE id=?",
+                (str(exc)[:1000], video_id),
+            )
+    finally:
+        with _cancelled_lock:
+            _cancelled_analyses.discard(video_id)
+
+
+@app.on_event("startup")
+def resume_interrupted_analyses() -> None:
+    """Resume unfinished local jobs after a single-worker server restart."""
+    with db() as conn:
+        rows = conn.execute("SELECT id,title,stored_name,duration FROM videos WHERE status='parsing'").fetchall()
+    for row in rows:
+        threading.Thread(
+            target=finish_analysis,
+            args=(row["id"], row["title"], str(UPLOADS / row["stored_name"]), row["duration"]),
+            daemon=True,
+        ).start()
 
 
 def video_dict(row: sqlite3.Row, include_analysis: bool = False) -> dict:
@@ -198,17 +264,23 @@ def video_dict(row: sqlite3.Row, include_analysis: bool = False) -> dict:
 
 @app.get("/")
 def index():
-    return FileResponse(BASE / "index.html")
+    return FileResponse(BASE / "index.html", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/app.js")
 def javascript():
-    return FileResponse(BASE / "app.js", media_type="application/javascript")
+    return FileResponse(BASE / "app.js", media_type="application/javascript", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "mode": "local-mock"}
+    return {
+        "ok": True,
+        "mode": "real-asr-ocr-vlm",
+        "deepseek_configured": _analyzer.deepseek.enabled,
+        "vlm_configured": _analyzer.vlm.enabled,
+        "vlm_model": _analyzer.vlm.model if _analyzer.vlm.enabled else None,
+    }
 
 
 @app.post("/api/videos", status_code=201)
@@ -230,10 +302,10 @@ async def upload_video(background_tasks: BackgroundTasks, file: UploadFile = Fil
             (THUMBNAILS / f"{video_id}.jpg").unlink(missing_ok=True)
             raise HTTPException(404, "当前对话不存在")
         conn.execute(
-            "INSERT INTO videos(id,title,original_name,stored_name,status,created_at,parsed_at,analysis,duration,session_id) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (video_id, display_title, file.filename or safe_name, safe_name, "parsing", now(), None, None, duration, session_id),
+            "INSERT INTO videos(id,title,original_name,stored_name,status,created_at,parsed_at,analysis,duration,session_id,analysis_stage,analysis_progress,status_info,analysis_error,analysis_mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (video_id, display_title, file.filename or safe_name, safe_name, "parsing", now(), None, None, duration, session_id, "queued", 1, "等待真实解析", None, "real"),
         )
-    background_tasks.add_task(finish_analysis, video_id, display_title)
+    background_tasks.add_task(finish_analysis, video_id, display_title, str(stored_path), duration)
     with db() as conn:
         return video_dict(conn.execute("SELECT * FROM videos WHERE id=?", (video_id,)).fetchone())
 
@@ -264,14 +336,38 @@ def get_video(video_id: str):
     return video_dict(row, True)
 
 
+@app.get("/api/videos/{video_id}/analysis-status")
+def analysis_status(video_id: str):
+    with db() as conn:
+        row = conn.execute("SELECT status,analysis_stage,analysis_progress,status_info,analysis_error,analysis_mode FROM videos WHERE id=?", (video_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "视频不存在")
+    return dict(row)
+
+
+@app.post("/api/videos/{video_id}/reanalyze", status_code=202)
+def reanalyze_video(video_id: str, background_tasks: BackgroundTasks):
+    with db() as conn:
+        row = conn.execute("SELECT id,title,stored_name,duration FROM videos WHERE id=?", (video_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "视频不存在")
+        conn.execute("UPDATE videos SET status='parsing',analysis_stage='queued',analysis_progress=1,status_info='等待真实解析',analysis_error=NULL,analysis_mode='real' WHERE id=?", (video_id,))
+    background_tasks.add_task(finish_analysis, row["id"], row["title"], str(UPLOADS / row["stored_name"]), row["duration"])
+    return {"video_id": video_id, "status": "parsing"}
+
+
 @app.delete("/api/videos/{video_id}", status_code=204)
 def delete_video(video_id: str):
     with db() as conn:
-        row = conn.execute("SELECT stored_name FROM videos WHERE id=?", (video_id,)).fetchone()
+        row = conn.execute("SELECT stored_name,status FROM videos WHERE id=?", (video_id,)).fetchone()
         if not row: raise HTTPException(404, "视频不存在")
+        if row["status"] == "parsing":
+            with _cancelled_lock:
+                _cancelled_analyses.add(video_id)
         conn.execute("DELETE FROM videos WHERE id=?", (video_id,))
     (UPLOADS / row["stored_name"]).unlink(missing_ok=True)
     (THUMBNAILS / f"{video_id}.jpg").unlink(missing_ok=True)
+    shutil.rmtree(ANALYSIS / video_id, ignore_errors=True)
 
 
 class ClipRequest(BaseModel):
@@ -413,31 +509,42 @@ def ask(session_id: str, req: AskRequest):
         if req.video_ids:
             query += f" AND id IN ({','.join('?' for _ in req.video_ids)})"; args = req.video_ids
         videos = conn.execute(query + " ORDER BY parsed_at DESC", args).fetchall()
-    keywords = [x for x in re.findall(r"[\w\u4e00-\u9fff]+", req.question.lower()) if len(x) > 1]
-    keywords += [term for term in ("创建", "项目", "导入", "格式", "性能", "优化", "问题", "配置") if term in req.question]
-    scored = []
-    for v in videos:
-        analysis = json.loads(v["analysis"])
-        for chapter in analysis["chapters"]:
-            for seg in chapter["segments"]:
-                text = f"{seg['title']} {seg['summary']} {seg['subtitle']}".lower()
-                score = sum(1 for k in keywords if k in text)
-                scored.append((score, v, seg))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    hits = scored[:3] if scored else []
-    if hits:
-        best = hits[0][2]
-        if any(term in req.question for term in ("创建", "项目")):
-            steps = ["点击侧边栏的“全局添加”图标", "在弹出的对话框中选择“新项目模板”", "填写项目名称及所属部门并保存配置"]
-        else:
-            steps = [s["summary"] for _, _, s in hits]
-        answer = f"在视频中，讲师从「{best['title']}」开始详细说明。{best['summary']}主要步骤包括："
+    real_result = semantic_search(req.question, [dict(video) for video in videos], ANALYSIS, _analyzer.deepseek)
+    real_hits = real_result["hits"]
+    if real_hits:
+        video_urls = {video["id"]: f"/media/{video['stored_name']}" for video in videos}
+        answer = real_result["answer"]
+        steps = [step for step in real_result["steps"] if step]
+        clips = [{
+            "video_id": hit["video_id"],
+            "video_url": video_urls.get(hit["video_id"], ""),
+            "thumbnail_url": f"/thumbnails/{hit['video_id']}.jpg",
+            "start_time": hit["start"], "end_time": hit["end"],
+        } for hit in real_hits]
+        related = real_result["related_questions"][:3]
+        metadata = {"clips": clips, "steps": steps, "related_questions": related, "retrieval_mode": "real-semantic"}
     else:
-        steps = []
-        answer = "当前还没有可检索的已解析视频。你仍然可以直接提问；上传视频并等待约 3 秒后，我会结合片段字幕给出带时间点的回答。"
-    clips = [{"video_id": v["id"], "video_title": v["title"], "thumbnail_url": f"/thumbnails/{v['id']}.jpg", **{k: s[k] for k in ("id", "title", "start_time", "end_time", "subtitle")}} for _, v, s in hits]
-    related = [f"{hits[0][2]['title']}的具体操作步骤是什么？" if hits else "如何上传并解析视频？", "这个主题还有哪些常见问题？", "请总结所有相关片段的关键要点"]
-    metadata = {"clips": clips, "steps": steps, "answer_time": hits[0][2]["start_time"] if hits else None, "related_questions": related}
+        # Compatibility fallback for legacy Mock videos that have not been re-analyzed.
+        keywords = [x for x in re.findall(r"[\w\u4e00-\u9fff]+", req.question.lower()) if len(x) > 1]
+        keywords += [term for term in ("创建", "项目", "导入", "格式", "性能", "优化", "问题", "配置") if term in req.question]
+        scored = []
+        for v in videos:
+            analysis = json.loads(v["analysis"])
+            for chapter in analysis["chapters"]:
+                for seg in chapter["segments"]:
+                    text = f"{seg['title']} {seg['summary']} {seg['subtitle']}".lower()
+                    scored.append((sum(1 for key in keywords if key in text), v, seg))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        hits = scored[:3] if scored else []
+        if hits:
+            best = hits[0][2]
+            steps = [segment["summary"] for _, _, segment in hits]
+            answer = f"在视频中，讲师从「{best['title']}」开始详细说明。{best['summary']}"
+        else:
+            steps, answer = [], "当前还没有可检索的视频，请先上传并完成真实解析。"
+        clips = [{"video_id": v["id"], "video_url": f"/media/{v['stored_name']}", "thumbnail_url": f"/thumbnails/{v['id']}.jpg", "start_time": segment["start_time"], "end_time": segment["end_time"]} for _, v, segment in hits]
+        related = ["请总结相关片段", "还有哪些相关内容？", "画面文字中提到了什么？"]
+        metadata = {"clips": clips, "steps": steps, "related_questions": related, "retrieval_mode": "legacy-mock"}
     ts = now()
     with db() as conn:
         conn.execute("INSERT INTO messages(session_id,role,content,metadata,created_at) VALUES (?,?,?,?,?)", (session_id, "user", req.question, "{}", ts))
@@ -447,3 +554,31 @@ def ask(session_id: str, req: AskRequest):
             conn.execute("UPDATE sessions SET title=?,updated_at=? WHERE id=?", (req.question[:32], ts, session_id))
         else: conn.execute("UPDATE sessions SET updated_at=? WHERE id=?", (ts, session_id))
     return {"answer": answer, **metadata}
+
+
+def _stream_event(event: dict) -> str:
+    return json.dumps(event, ensure_ascii=False) + "\n"
+
+
+@app.post("/api/sessions/{session_id}/ask/stream")
+def ask_stream(session_id: str, req: AskRequest):
+    """Stream retrieval state, answer text and final evidence as NDJSON."""
+    def generate():
+        yield _stream_event({"type": "status"})
+        try:
+            result = ask(session_id, req)
+            answer = result.pop("answer")
+            yield _stream_event({"type": "start"})
+            for offset in range(0, len(answer), 2):
+                yield _stream_event({"type": "delta", "content": answer[offset:offset + 2]})
+                time.sleep(0.025)
+            yield _stream_event({"type": "done", "metadata": result})
+        except HTTPException as exc:
+            yield _stream_event({"type": "error", "content": str(exc.detail)})
+        except Exception as exc:
+            yield _stream_event({"type": "error", "content": f"生成回答失败：{str(exc)[:300]}"})
+
+    return StreamingResponse(
+        generate(), media_type="application/x-ndjson; charset=utf-8",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

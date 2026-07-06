@@ -1,6 +1,6 @@
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
-const state = { view: "chat", videos: [], filter: "all", query: "", session: null, sessions: [], video: null, tab: "segments", selectedSegment: null, selectedChapterId: null, poll: null, analyzedExpanded: true, uploadOrigin: "chat" };
+const state = { view: "chat", videos: [], filter: "all", query: "", session: null, sessions: [], video: null, tab: "segments", selectedSegment: null, selectedChapterId: null, poll: null, analyzedExpanded: true, uploadOrigin: "chat", asking: false };
 
 async function api(path, options = {}) {
   const config = { ...options, headers: { ...(options.body instanceof FormData ? {} : { "Content-Type": "application/json" }), ...(options.headers || {}) } };
@@ -15,8 +15,8 @@ async function api(path, options = {}) {
 
 function esc(value = "") { const node = document.createElement("div"); node.textContent = value; return node.innerHTML; }
 function formatTime(seconds = 0) { const n = Math.max(0, Math.floor(seconds)); const h = Math.floor(n / 3600); const m = Math.floor((n % 3600) / 60); const s = n % 60; return h ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`; }
-function parsingProgress(video) { const elapsed = Math.max(0, Date.now() - new Date(video.created_at).getTime()); return Math.min(95, Math.max(5, Math.round(elapsed / 3000 * 100))); }
-function libraryStatus(video) { return video.status === "parsed" ? '<span class="thumb-status parsed">● 已解析</span>' : `<span class="thumb-status parsing">◔ 解析中 ${parsingProgress(video)}%</span>`; }
+function parsingProgress(video) { return Math.max(1, Math.min(99, Number(video.analysis_progress) || 1)); }
+function libraryStatus(video) { if (video.status === "parsed") return '<span class="thumb-status parsed">● 已解析</span>'; if (video.status === "error") return '<span class="thumb-status error">! 解析失败</span>'; return `<span class="thumb-status parsing" title="${esc(video.status_info || "正在解析")}">◔ 解析中 ${parsingProgress(video)}%</span>`; }
 function parseTime(value = "") { const parts = String(value).trim().split(":").map(Number); if (!parts.length || parts.some(Number.isNaN)) return NaN; return parts.reduce((total, part) => total * 60 + part, 0); }
 function toast(message) { const el = $("#toast"); el.textContent = message; el.classList.add("show"); setTimeout(() => el.classList.remove("show"), 2400); }
 function openModal(id) { $(id).classList.add("open"); }
@@ -75,13 +75,15 @@ async function selectSession(id) {
 
 function assistantHtml(message) {
   const metadata = message.metadata || {};
+  if (message.streaming) return `<div class="message"><div class="avatar">AI</div><div class="assistant-body"><div class="bubble streaming-bubble"><span class="streaming-content">${esc(message.content)}</span><span class="typing-cursor"></span><span class="loading-dots" aria-label="AI 正在生成"><i></i><i></i><i></i></span></div></div></div>`;
   const clipItems = metadata.clips || [], steps = metadata.steps || [];
   const clips = clipItems.map(c => `<div class="clip-card" data-clip-video="${c.video_id}" data-time="${c.start_time}"><strong>▶ ${esc(c.title)} · ${formatTime(c.start_time)}–${formatTime(c.end_time)}</strong><small>${esc(c.video_title)}<br>${esc(c.subtitle)}</small></div>`).join("");
   const questions = (metadata.related_questions || []).map(q => `<button class="pill" data-question="${esc(q)}">${esc(q)}</button>`).join("");
   if (steps.length || clipItems.length) {
     const evidence = clipItems[0];
-    const evidenceHtml = evidence ? `<div class="ai-evidence-card" data-clip-video="${evidence.video_id}" data-time="${evidence.start_time}"><div class="ai-evidence-image"><img src="${evidence.thumbnail_url || ""}" alt="${esc(evidence.video_title)}"><span class="ai-evidence-time">${formatTime(evidence.start_time)}</span></div><div class="ai-evidence-copy"><strong>操作演示：${esc(evidence.title)}</strong><p>“${esc(evidence.subtitle)}”</p></div></div>` : "";
-    return `<div class="message"><div class="avatar">AI</div><div class="assistant-body"><div class="ai-structured"><p class="ai-structured-intro">${esc(message.content)}${metadata.answer_time != null ? `<span class="answer-time">${formatTime(metadata.answer_time)}</span>` : ""}</p>${steps.length ? `<ul class="ai-steps">${steps.map(step => `<li>${esc(step)}</li>`).join("")}</ul>` : ""}${evidenceHtml}</div>${questions ? `<div class="questions">${questions}</div>` : ""}</div></div>`;
+    const evidenceHtml = evidence?.video_url ? `<div class="ai-video-clip"><video class="ai-inline-clip" controls preload="metadata" poster="${esc(evidence.thumbnail_url || "")}" src="${esc(evidence.video_url)}#t=${Number(evidence.start_time) || 0},${Number(evidence.end_time) || 0}" data-start="${Number(evidence.start_time) || 0}" data-end="${Number(evidence.end_time) || 0}"></video></div>` : "";
+    const thinkingHtml = steps.length ? `<details class="ai-thinking" open><summary><span class="thinking-chevron">⌄</span><span>思考内容</span><small>点击隐藏</small></summary><div class="thinking-body"><ul class="ai-steps">${steps.map(step => `<li>${esc(step)}</li>`).join("")}</ul></div></details>` : "";
+    return `<div class="message"><div class="avatar">AI</div><div class="assistant-body"><div class="ai-structured">${thinkingHtml}<div class="ai-final-answer"><p class="ai-structured-intro">${esc(message.content)}</p>${evidenceHtml}</div></div>${questions ? `<div class="questions">${questions}</div>` : ""}</div></div>`;
   }
   return `<div class="message"><div class="avatar">AI</div><div class="assistant-body"><div class="bubble">${esc(message.content)}</div>${clips}${questions ? `<div class="questions">${questions}</div>` : ""}</div></div>`;
 }
@@ -93,18 +95,47 @@ function renderMessages() {
   $("#messages").innerHTML = `<div class="analysis-state ${state.analyzedExpanded ? "" : "collapsed"}"><button class="analysis-state-head" data-toggle-analysis><span class="analysis-state-title"><span class="analysis-chevron">⌄</span>${parsedVideos.length} 个视频已解析</span><span class="good">● 解析完成</span></button><div class="analysis-state-list">${videoCards || '<div class="status">暂无已解析视频</div>'}</div></div>` +
     (messages.length ? messages.map(m => m.role === "user" ? `<div class="message user"><div class="bubble">${esc(m.content)}</div></div>` : assistantHtml(m)).join("") : assistantHtml({ content: "你好，我可以帮你从视频中找到相关内容。你可以问我关于视频内容、具体动作或提到的关键术语。", metadata: { related_questions: ["如何上传并解析视频？", "视频中讲了哪些核心内容？"] } }));
   const box = $("#messages"); box.scrollTop = box.scrollHeight;
+  $$(".ai-inline-clip", box).forEach(video => {
+    const start = Number(video.dataset.start) || 0, end = Number(video.dataset.end) || Infinity;
+    video.addEventListener("loadedmetadata", () => { video.currentTime = start; }, { once: true });
+    video.addEventListener("play", () => { if (video.currentTime < start || video.currentTime >= end) video.currentTime = start; });
+    video.addEventListener("timeupdate", () => { if (!video.paused && video.currentTime >= end) { video.pause(); video.currentTime = end; } });
+  });
 }
 
 async function ask(question) {
   question = (question || $("#question").value).trim();
-  if (!question || !state.session) return;
+  if (!question || !state.session || state.asking) return;
+  state.asking = true; $("#send").disabled = true;
   $("#question").value = "";
-  state.session.messages.push({ role: "user", content: question, metadata: {} }, { role: "assistant", content: "正在检索已解析的视频片段…", metadata: {} });
+  const assistant = { role: "assistant", content: "", metadata: {}, streaming: true };
+  state.session.messages.push({ role: "user", content: question, metadata: {} }, assistant);
   renderMessages();
   try {
-    await api(`/api/sessions/${state.session.id}/ask`, { method: "POST", body: JSON.stringify({ question, video_ids: [] }) });
+    const response = await fetch(`/api/sessions/${state.session.id}/ask/stream`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ question, video_ids: [] }) });
+    if (!response.ok || !response.body) throw new Error(`请求失败 (${response.status})`);
+    const reader = response.body.getReader(), decoder = new TextDecoder(); let buffer = "", completed = false;
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      const lines = buffer.split("\n"); buffer = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const event = JSON.parse(line);
+        if (event.type === "status") assistant.content = "";
+        if (event.type === "start") assistant.content = "";
+        if (event.type === "delta") assistant.content += event.content;
+        if (event.type === "done") { assistant.metadata = event.metadata || {}; assistant.streaming = false; completed = true; }
+        if (event.type === "error") throw new Error(event.content || "生成回答失败");
+        const content = $(".streaming-content"); if (content) content.textContent = assistant.content;
+        const box = $("#messages"); box.scrollTop = box.scrollHeight;
+      }
+      if (done) break;
+    }
+    if (!completed) throw new Error("回答流意外中断");
     await loadSessions(state.session.id);
-  } catch (error) { state.session.messages.pop(); toast(error.message); renderMessages(); }
+  } catch (error) { assistant.content = `回答失败：${error.message}`; assistant.streaming = false; toast(error.message); renderMessages(); }
+  finally { state.asking = false; $("#send").disabled = false; }
 }
 
 async function loadVideos(silent = false) {
@@ -123,7 +154,13 @@ function renderLibrary() {
   const visible = state.videos.filter(v => (state.filter === "all" || v.status === state.filter) && (!query || `${v.title} ${(v.tags || []).join(" ")}`.toLowerCase().includes(query)));
   const parsedCount = state.videos.filter(v => v.status === "parsed").length, parsingCount = state.videos.filter(v => v.status === "parsing").length;
   $("#filters [data-filter='all']").textContent = "全部视频"; $("#filters [data-filter='parsed']").textContent = `已解析 (${parsedCount})`; $("#filters [data-filter='parsing']").textContent = `解析中 (${parsingCount})`;
-  $("#video-grid").innerHTML = visible.length ? visible.map(v => `<article class="video-card"><div class="thumb">${v.thumbnail_url ? `<img src="${v.thumbnail_url}" alt="${esc(v.title)} 的视频封面" loading="lazy">` : '<div class="thumb-fallback"></div>'}${libraryStatus(v)}${v.duration ? `<span class="thumb-duration">${formatTime(v.duration)}</span>` : ""}</div><div class="video-info"><h3 title="${esc(v.title)}">${esc(v.title)}</h3><div>${(v.tags || []).slice(0, 3).map(t => `<span class="tag">${esc(t)}</span>`).join("")}</div><button class="open-video" data-video="${v.id}" ${v.status !== "parsed" ? "disabled" : ""}>${v.status === "parsed" ? "查看解析结果" : "请稍候…"}</button></div></article>`).join("") : `<div class="empty">还没有符合条件的视频<br><button class="primary" data-upload style="margin-top:14px">上传第一个视频</button></div>`;
+  $("#video-grid").innerHTML = visible.length ? visible.map(v => {
+    let primaryAction;
+    if (v.status === "error") primaryAction = `<button class="open-video" data-reanalyze="${v.id}" title="${esc(v.analysis_error || "解析失败")}">重新解析</button>`;
+    else if (v.status === "parsed") primaryAction = `<button class="open-video" data-video="${v.id}">查看解析结果</button>`;
+    else primaryAction = `<button class="open-video" disabled>${esc(v.status_info || "正在解析…")}</button>`;
+    return `<article class="video-card"><div class="thumb">${v.thumbnail_url ? `<img src="${v.thumbnail_url}" alt="${esc(v.title)} 的视频封面" loading="lazy">` : '<div class="thumb-fallback"></div>'}<button class="delete-video" data-delete-video="${v.id}" data-video-title="${esc(v.title)}" title="删除视频">⌫ 删除</button>${libraryStatus(v)}${v.duration ? `<span class="thumb-duration">${formatTime(v.duration)}</span>` : ""}</div><div class="video-info"><h3 title="${esc(v.title)}">${esc(v.title)}</h3><div>${(v.tags || []).slice(0, 3).map(t => `<span class="tag">${esc(t)}</span>`).join("")}</div><div class="video-actions">${primaryAction}</div></div></article>`;
+  }).join("") : `<div class="empty">还没有符合条件的视频<br><button class="primary" data-upload style="margin-top:14px">上传第一个视频</button></div>`;
 }
 
 async function uploadVideo() {
@@ -135,7 +172,7 @@ async function uploadVideo() {
   $("#upload-submit").disabled = true;
   try {
     await api("/api/videos", { method: "POST", body: data });
-    progress.textContent = "上传完成，后台正在解析"; toast("上传成功，预计 3 秒完成解析"); closeModals(); navigate(state.uploadOrigin === "chat" ? "chat" : "library");
+    progress.textContent = "上传完成，后台正在进行真实 ASR/OCR 解析"; toast("上传成功，真实解析已进入队列"); closeModals(); navigate(state.uploadOrigin === "chat" ? "chat" : "library");
     $("#upload-file").value = ""; $("#upload-title").value = ""; showSelectedFile(null); await loadVideos();
   } catch (e) { progress.textContent = e.message; }
   finally { $("#upload-submit").disabled = false; }
@@ -162,10 +199,10 @@ function renderAnalysis() {
     const chapters = state.video.analysis.chapters.filter(c => !q || JSON.stringify(c).toLowerCase().includes(q.toLowerCase()));
     html = chapters.length ? `<div class="chapter-timeline">${chapters.map(c => `<div class="chapter-item ${state.selectedChapterId === c.id ? "active" : ""}" data-chapter="${c.id}" data-time="${c.start_time}"><span class="chapter-node"></span><div class="chapter-copy"><h4>${highlight(c.title, q)}</h4><p>${highlight(c.segments[0]?.summary || `${c.segments.length} 个语义片段`, q)}</p></div><div class="chapter-time"><span>${formatTime(c.start_time)}</span><span class="chapter-time-dash">–</span><span>${formatTime(c.end_time)}</span></div></div>`).join("")}</div>` : "";
   } else {
-    const segments = allSegments().filter(s => !q || `${s.title} ${s.summary} ${s.subtitle} ${s.chapter}`.toLowerCase().includes(q.toLowerCase()));
+    const segments = allSegments().filter(s => !q || `${s.title} ${s.summary} ${s.subtitle} ${s.ocr_text || ""} ${s.chapter}`.toLowerCase().includes(q.toLowerCase()));
     html = segments.map(s => state.tab === "segments"
       ? `<div class="result-card segment-summary-card" data-segment="${s.id}" data-time="${s.start_time}"><h4>${highlight(s.title, q)}</h4><span class="segment-time">${formatTime(s.start_time)} – ${formatTime(s.end_time)}</span><p>${highlight(s.summary, q)}</p><button class="play-segment" data-time="${s.start_time}" type="button"><span class="play-segment-icon">▶</span>播放此片段</button></div>`
-      : `<div class="result-card" data-segment="${s.id}" data-time="${s.start_time}"><h4>▶ ${highlight(s.title, q)}</h4><small>${formatTime(s.start_time)}–${formatTime(s.end_time)} · ${highlight(s.chapter, q)}</small><p>${highlight(s.subtitle, q)}</p></div>`
+      : `<div class="result-card" data-segment="${s.id}" data-time="${s.start_time}"><h4>▶ ${highlight(s.title, q)}</h4><small>${formatTime(s.start_time)}–${formatTime(s.end_time)} · ${highlight(s.chapter, q)}</small><p>${highlight(s.subtitle || "（无语音字幕）", q)}</p>${s.ocr_text ? `<div class="ocr-evidence">画面文字：${highlight(s.ocr_text, q)}</div>` : ""}</div>`
     ).join("");
   }
   $("#analysis-results").innerHTML = html || `<div class="empty">没有匹配“${esc(q)}”的内容</div>`;
@@ -182,8 +219,10 @@ document.addEventListener("click", async event => {
   if (event.target.closest("[data-close]")) closeModals();
   const session = event.target.closest("[data-session]"); if (session && !event.target.closest("[data-delete-session]")) { await selectSession(session.dataset.session); navigate("chat"); return; }
   const del = event.target.closest("[data-delete-session]"); if (del) { event.stopPropagation(); if (confirm("删除这个对话及其全部消息？")) { await api(`/api/sessions/${del.dataset.deleteSession}`, { method: "DELETE" }); state.session = null; await loadSessions(); } }
+  const deleteVideo = event.target.closest("[data-delete-video]"); if (deleteVideo) { event.stopPropagation(); const title = deleteVideo.dataset.videoTitle || "该视频"; if (confirm(`确定删除“${title}”吗？\n视频源文件、封面和解析结果都会被删除，且无法恢复。`)) { try { await api(`/api/videos/${deleteVideo.dataset.deleteVideo}`, { method: "DELETE" }); if (state.video?.id === deleteVideo.dataset.deleteVideo) state.video = null; toast("视频已删除"); await loadVideos(); } catch (e) { toast(e.message); } } return; }
   const filter = event.target.closest("[data-filter]"); if (filter) { state.filter = filter.dataset.filter; $$("#filters button").forEach(x => x.classList.toggle("active", x === filter)); loadVideos(); }
   const video = event.target.closest("[data-video]"); if (video) openVideo(video.dataset.video);
+  const reanalyze = event.target.closest("[data-reanalyze]"); if (reanalyze) { try { await api(`/api/videos/${reanalyze.dataset.reanalyze}/reanalyze`, { method: "POST" }); toast("已重新加入真实解析队列"); loadVideos(); } catch (e) { toast(e.message); } return; }
   const clipVideo = event.target.closest("[data-clip-video]"); if (clipVideo) openVideo(clipVideo.dataset.clipVideo, clipVideo.dataset.time);
   const chapter = event.target.closest("[data-chapter]"); if (chapter) { state.selectedChapterId = chapter.dataset.chapter; seek(chapter.dataset.time); renderAnalysis(); return; }
   const time = event.target.closest("[data-time]"); if (time && !time.dataset.clipVideo) { const seg = time.closest("[data-segment]"); if (seg) state.selectedSegment = allSegments().find(s => s.id === seg.dataset.segment); seek(time.dataset.time); }

@@ -34,7 +34,7 @@
     .video-card:hover .thumb::after{background:#0f172a08}
     .thumb-fallback{width:100%;height:100%;background:linear-gradient(135deg,#1e293b,#475569)}
     .thumb-status{position:absolute;right:10px;top:10px;z-index:2;display:flex;align-items:center;gap:5px;border-radius:4px;padding:7px 9px;font-size:11px;font-weight:700;box-shadow:0 2px 8px #0f172a20}
-    .thumb-status.parsed{background:#f2c900;color:#3c3100}.thumb-status.parsing{background:#04c9b5;color:white}
+    .thumb-status.parsed{background:#f2c900;color:#3c3100}.thumb-status.parsing{background:#04c9b5;color:white}.thumb-status.error{background:#dc2626;color:white}
     .thumb-duration{position:absolute;right:10px;bottom:10px;z-index:2;border-radius:4px;padding:6px 7px;background:#0f172ab8;color:white;font-size:10px;font-weight:600;font-variant-numeric:tabular-nums}
     .ai-structured{width:min(820px,100%);border:1px solid #e2bd00;border-left:5px solid #e2bd00;border-radius:0 16px 16px 0;background:#fff;padding:20px 22px;box-shadow:0 2px 8px #0f172a0a}
     .ai-structured-intro{margin:0;color:var(--text);font-size:14px;line-height:1.8}.answer-time{display:inline-block;background:#fff6c7;color:#6c5700;border-radius:4px;padding:0 5px;font-weight:700;margin-left:5px}
@@ -42,6 +42,7 @@
     .ai-evidence-card{display:grid;grid-template-columns:210px minmax(0,1fr);border:1px solid var(--line);border-radius:11px;overflow:hidden;background:#f8fafc;cursor:pointer}
     .ai-evidence-card:hover{border-color:var(--primary)}.ai-evidence-image{position:relative;min-height:120px;background:#1e293b}.ai-evidence-image img{width:100%;height:100%;object-fit:cover;display:block}.ai-evidence-time{position:absolute;right:8px;bottom:8px;background:#0f172acc;color:white;border-radius:4px;padding:3px 6px;font-size:10px}
     .ai-evidence-copy{padding:15px 17px;display:flex;flex-direction:column;justify-content:space-between;min-width:0}.ai-evidence-copy strong{font-size:15px}.ai-evidence-copy p{margin:10px 0 0;color:#64748b;font-size:12px;font-style:italic;line-height:1.6}
+    .ocr-evidence{margin-top:7px;padding:7px 9px;border-radius:6px;background:#eef6ff;color:#47627f;font-size:11px;line-height:1.5}
     @media(max-width:650px){.ai-evidence-card{grid-template-columns:1fr}.ai-evidence-image{height:150px}}
     .library-head{align-items:flex-end;padding-bottom:22px;border-bottom:1px solid var(--line);margin-bottom:18px}
     .library-heading h1{font-size:34px;line-height:1.15;margin:0 0 7px;letter-spacing:-1px}
@@ -110,6 +111,10 @@
     #subtitle-modal .preview{height:210px;background:#f8fafc;color:#52647b;border:1px solid #e5ebf2;border-radius:10px;padding:18px;font-size:12px;line-height:1.7}
     @media(max-width:650px){.subtitle-formats{grid-template-columns:repeat(2,1fr)}}
     @media(max-width:850px){.analysis-state-list{grid-template-columns:1fr}}
+    .video-actions{display:grid;grid-template-columns:1fr;gap:7px;margin-top:13px}.video-actions .open-video{font-size:12px;padding:8px 5px;margin-top:0}.delete-video{position:absolute;left:10px;top:10px;z-index:3;border:1px solid #fecaca;background:#fffffff2;color:#dc2626;border-radius:6px;padding:6px 9px;font-size:11px;font-weight:700;box-shadow:0 2px 8px #0f172a24}.delete-video:hover{background:#dc2626;color:#fff;border-color:#dc2626}
+    .streaming-bubble{min-width:72px;min-height:44px;display:flex;align-items:center}.typing-cursor{display:inline-block;width:2px;height:1.05em;margin-left:3px;vertical-align:-2px;background:var(--primary);animation:cursor-blink .75s steps(1) infinite}.streaming-content:empty+.typing-cursor{display:none}.loading-dots{display:none;align-items:center;gap:6px}.streaming-content:empty+.typing-cursor+.loading-dots{display:inline-flex}.loading-dots i{width:7px;height:7px;border-radius:50%;background:#ead9b9;animation:dot-pulse 1.15s ease-in-out infinite}.loading-dots i:nth-child(2){animation-delay:.16s}.loading-dots i:nth-child(3){animation-delay:.32s}@keyframes cursor-blink{50%{opacity:0}}@keyframes dot-pulse{0%,60%,100%{opacity:.35;transform:translateY(0)}30%{opacity:1;transform:translateY(-4px)}}
+    .ai-video-clip{margin-top:16px;border-radius:11px;overflow:hidden;background:#000;line-height:0}.ai-inline-clip{display:block;width:100%;max-height:420px;aspect-ratio:16/9;object-fit:contain;background:#000}
+    .ai-thinking{margin:-4px -4px 18px;border-bottom:1px solid #e8edf3;padding:0 4px 16px}.ai-thinking summary{display:flex;align-items:center;gap:8px;color:#64748b;font-weight:700;cursor:pointer;list-style:none;user-select:none}.ai-thinking summary::-webkit-details-marker{display:none}.ai-thinking summary small{margin-left:auto;color:#94a3b8;font-size:11px;font-weight:500}.thinking-chevron{display:inline-grid;place-items:center;width:20px;height:20px;transition:transform .2s}.ai-thinking:not([open]) .thinking-chevron{transform:rotate(-90deg)}.ai-thinking:not([open]) summary small{font-size:0}.ai-thinking:not([open]) summary small::after{content:"点击展开";font-size:11px}.thinking-body{padding:6px 4px 0 24px}.ai-thinking .ai-steps{margin:8px 0 0;color:#64748b}.ai-final-answer{color:var(--text)}
   </style>
 </head>
 <body>
@@ -143,5 +148,5 @@
 
 <div id="subtitle-modal" class="modal-backdrop"><div class="modal"><div class="modal-head"><h3>字幕导出</h3><button class="close" data-close>×</button></div><div class="modal-body"><div class="subtitle-section"><span class="subtitle-section-title">导出格式</span><div class="subtitle-formats"><button class="subtitle-format active" data-subtitle-format="srt">SRT<small>推荐</small></button><button class="subtitle-format" data-subtitle-format="vtt">VTT</button><button class="subtitle-format" data-subtitle-format="txt">TXT</button><button class="subtitle-format" data-subtitle-format="json">JSON</button></div></div><div class="subtitle-section"><span class="subtitle-section-title">导出范围</span><div class="subtitle-ranges"><label class="subtitle-range"><input type="radio" name="subtitle-range" value="all" checked>全部字幕</label><label class="subtitle-range"><input type="radio" name="subtitle-range" value="segment">当前选中片段</label></div></div><div class="subtitle-section" style="margin-bottom:0"><span class="subtitle-section-title">导出预览</span><div id="subtitle-preview" class="preview">正在生成预览...</div></div></div><div class="modal-foot"><button class="soft" data-close>取消</button><button id="subtitle-download" class="primary">立即导出</button></div></div></div>
 <div id="toast" class="toast"></div>
-<script src="/app.js"></script>
+<script src="/app.js?v=20260706-thinking"></script>
 </body></html>
