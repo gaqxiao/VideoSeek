@@ -1,6 +1,6 @@
 # VideoSeek 智能视频检索 Demo
 
-FastAPI + SQLite 视频智能检索 Demo。ASR 使用本地 faster-whisper，OCR 使用本地 RapidOCR；仅当 ASR/OCR 信息不足时，调用 VLM 补充关键帧中的动作、对象和结果；DeepSeek API 负责多模态结果的语义分段、摘要和问答。视频、原始识别结果、索引、对话与导出文件都保存在 `data/`。
+FastAPI + SQLite 视频智能检索 Demo。ASR 使用本地 faster-whisper，OCR 使用本地 RapidOCR；仅当 ASR/OCR 信息不足时，调用 VLM 补充关键帧中的动作、对象和结果；DeepSeek API 负责多模态结果的语义分段、章节归纳、摘要和问答。视频、原始识别结果、索引、对话与导出文件都保存在 `data/`。
 
 ## 启动
 
@@ -18,7 +18,7 @@ python -m uvicorn main:app --reload
 ## 快速体验
 
 1. 在“视频库”点击“上传视频”，选择 MP4/MOV/WebM/AVI/MKV 文件。
-2. 上传后依次执行音频提取、真实 ASR、视频抽帧 OCR、信息充分性判断、按需 VLM，再由 DeepSeek 对全部候选做一次全局语义分段；视频越长耗时越久。
+2. 上传后依次执行音频提取、真实 ASR、视频抽帧 OCR、信息充分性判断、按需 VLM，再由 DeepSeek 完成全局语义分段和章节归纳；视频越长耗时越久。
 3. 打开解析结果，可切换片段摘要、字幕和章节；输入关键词会立即高亮检索结果。
 4. 点击片段会让播放器跳到对应时间；底部可真实导出字幕和剪辑。
 5. 返回“对话检索”直接提问。系统使用本地同义词、BM25 和字符匹配召回 ASR/OCR/VLM 融合片段，只调用一次 DeepSeek，并将模型 token 实时流式传给前端。
@@ -33,6 +33,8 @@ python -m uvicorn main:app --reload
 - 独立密钥：设置 `VLM_API_KEY`；留空时复用 `DEEPSEEK_V3_API_KEY`。
 
 首次解析时 faster-whisper 会下载本地模型。默认 `small + CPU int8`；可在 `.env` 调整 `WHISPER_MODEL` 和 OCR 抽帧间隔。
+
+解析时终端会输出 `[VideoSeek]` 前缀的结构化日志，包括视频分类、各片段 ASR/OCR 信息充分性、缺失字段、VLM 补全结果，以及 DeepSeek/VLM 的原始输出。日志不会打印 API Key，但原始输出可能包含视频文字内容。
 
 若系统已安装 `ffmpeg`，剪辑导出会执行真实裁剪；未安装时自动退化为可下载的 Demo 文件。
 

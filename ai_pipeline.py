@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import re
 import shutil
@@ -21,6 +22,16 @@ from rank_bm25 import BM25Okapi
 
 
 Progress = Callable[[str, int, str | None], None]
+logger = logging.getLogger("uvicorn.error")
+
+
+def _log_json(event: str, payload) -> None:
+    """Emit readable UTF-8 analysis logs without ever including credentials."""
+    try:
+        rendered = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        rendered = str(payload)
+    logger.info("[VideoSeek][%s] %s", event, rendered)
 
 VIDEO_TYPE_SCHEMAS = {
     "tutorial": ["page", "action", "object", "result"],
@@ -101,9 +112,11 @@ class DeepSeekClient:
             response = self.client.chat.completions.create(**kwargs, response_format={"type": "json_object"})
         except Exception:
             response = self.client.chat.completions.create(**kwargs)
-        return _safe_json(response.choices[0].message.content or "{}")
+        raw = response.choices[0].message.content or "{}"
+        _log_json("大模型原始输出/DeepSeek", {"model": self.model, "purpose": "json", "content": raw})
+        return _safe_json(raw)
 
-    def json_once(self, system: str, user: str, max_tokens: int = 2000) -> dict:
+    def json_once(self, system: str, user: str, max_tokens: int = 2000, purpose: str = "json") -> dict:
         """One non-retrying JSON call, used for global semantic segmentation."""
         if not self.client:
             raise RuntimeError("未设置 DEEPSEEK_API_KEY 或 DEEPSEEK_V3_API_KEY")
@@ -113,7 +126,11 @@ class DeepSeekClient:
             temperature=0.1,
             max_tokens=max_tokens,
         )
-        return _safe_json(response.choices[0].message.content or "{}")
+        raw = response.choices[0].message.content or "{}"
+        if purpose == "json":
+            purpose = "章节归纳" if "章节" in system else "全局语义分段" if "语义分段" in system else purpose
+        _log_json("大模型原始输出/DeepSeek", {"model": self.model, "purpose": purpose, "content": raw})
+        return _safe_json(raw)
 
     def stream_answer(self, question: str, hits: list[dict]):
         if not self.client:
@@ -132,10 +149,17 @@ class DeepSeekClient:
             max_tokens=1000,
             stream=True,
         )
-        for event in stream:
-            content = event.choices[0].delta.content if event.choices else None
-            if content:
-                yield content
+        raw_parts: list[str] = []
+        try:
+            for event in stream:
+                content = event.choices[0].delta.content if event.choices else None
+                if content:
+                    raw_parts.append(content)
+                    yield content
+        finally:
+            _log_json("大模型原始输出/DeepSeek", {
+                "model": self.model, "purpose": "视频问答", "content": "".join(raw_parts),
+            })
 
 
 class VLMClient:
@@ -181,7 +205,10 @@ class VLMClient:
         if self.model.lower().startswith("qwen"):
             kwargs["extra_body"] = {"enable_thinking": False}
         response = self.client.chat.completions.create(**kwargs)
-        return _safe_json(response.choices[0].message.content or "{}")
+        raw = response.choices[0].message.content or "{}"
+        result = _safe_json(raw)
+        result["_raw_model_output"] = raw
+        return result
 
     def analyze(self, frames: list[tuple[float, Path]], asr_text: str, ocr_text: str, context: dict | None = None) -> dict:
         """Run remote vision in a killable subprocess so it cannot block the queue."""
@@ -199,7 +226,10 @@ class VLMClient:
                 [sys.executable, str(Path(__file__).with_name("vlm_worker.py")), str(request_path), str(output_path)],
                 check=True, capture_output=True, timeout=self.timeout + 5,
             )
-            return json.loads(output_path.read_text(encoding="utf-8"))
+            result = json.loads(output_path.read_text(encoding="utf-8"))
+            raw = result.pop("_raw_model_output", json.dumps(result, ensure_ascii=False))
+            _log_json("大模型原始输出/VLM", {"model": self.model, "purpose": "关键帧补全", "content": raw})
+            return result
 
 
 class RealVideoAnalyzer:
@@ -217,6 +247,7 @@ class RealVideoAnalyzer:
         self.vlm_visual_span = max(4.0, float(os.getenv("VLM_VISUAL_SEGMENT_SECONDS", "8")))
         self.vlm_frame_interval = max(1.0, float(os.getenv("VLM_FRAME_INTERVAL", "2")))
         self.semantic_max_segments = max(2, min(30, int(os.getenv("SEMANTIC_MAX_SEGMENTS", "10"))))
+        self.chapter_max_count = max(1, min(15, int(os.getenv("CHAPTER_MAX_COUNT", "8"))))
 
     def _whisper(self):
         with self._model_lock:
@@ -402,6 +433,20 @@ class RealVideoAnalyzer:
         video_type = video_profile["video_type"]
         for chunk in chunks:
             chunk["sufficiency_before_vlm"] = self._assess_segment_sufficiency(chunk, video_type)
+            assessment = chunk["sufficiency_before_vlm"]
+            log_payload = {
+                "segment_id": chunk["id"], "start": chunk["start"], "end": chunk["end"],
+                "video_type": video_type, "asr_chars": len(chunk.get("asr_text", "")),
+                "ocr_chars": len(chunk.get("ocr_text", "")), "sufficient": assessment["sufficient"],
+                "score": assessment["score"], "missing_fields": assessment["missing_fields"],
+                "asr_preview": chunk.get("asr_text", "")[:200], "ocr_preview": chunk.get("ocr_text", "")[:200],
+            }
+            _log_json("ASR/OCR信息充分性", log_payload)
+            if not assessment["sufficient"]:
+                _log_json("信息不足片段", {
+                    "segment_id": chunk["id"], "time_range": [chunk["start"], chunk["end"]],
+                    "missing_fields": assessment["missing_fields"], "schema": assessment["schema"],
+                })
         if not self.vlm.enabled or self.vlm_max_segments == 0:
             for chunk in chunks:
                 chunk["sufficiency_after_vlm"] = chunk["sufficiency_before_vlm"]
@@ -427,6 +472,7 @@ class RealVideoAnalyzer:
             except (OSError, subprocess.SubprocessError):
                 selected = self._select_keyframes(frames, chunk["start"], chunk["end"])
             if not selected:
+                _log_json("VLM跳过", {"segment_id": chunk["id"], "reason": "未筛选到可用关键帧"})
                 continue
             progress("vlm", min(88, 78 + int(index / max(len(pending), 1) * 10)), f"VLM 正在补充第 {index}/{len(pending)} 个信息不足片段")
             try:
@@ -434,8 +480,9 @@ class RealVideoAnalyzer:
                     selected, chunk.get("asr_text", ""), chunk.get("ocr_text", ""),
                     {"video_type": video_type, "missing_fields": chunk["sufficiency_before_vlm"]["missing_fields"]},
                 )
-            except Exception:
+            except Exception as exc:
                 chunk["vlm_status"] = "failed"
+                _log_json("VLM调用失败", {"segment_id": chunk["id"], "error": str(exc)})
                 progress("vlm", 88, "VLM 暂不可用，已降级为 ASR/OCR 结果")
                 break
             actions = result.get("actions") if isinstance(result.get("actions"), list) else []
@@ -452,6 +499,9 @@ class RealVideoAnalyzer:
             chunk["vlm_frame_times"] = [seconds for seconds, _ in selected]
             chunk["text"] = " ".join(filter(None, [chunk.get("asr_text"), chunk.get("ocr_text"), chunk.get("vlm_text")]))
             chunk["sufficiency_after_vlm"] = self._assess_segment_sufficiency(chunk, video_type)
+            _log_json("VLM补全后信息充分性", {
+                "segment_id": chunk["id"], **chunk["sufficiency_after_vlm"],
+            })
         for chunk in chunks:
             chunk.setdefault("sufficiency_after_vlm", self._assess_segment_sufficiency(chunk, video_type))
         return chunks
@@ -489,7 +539,8 @@ class RealVideoAnalyzer:
         )
         try:
             proposed = self.deepseek.json_once(system, user, max_tokens=2400).get("segments", [])
-        except Exception:
+        except Exception as exc:
+            _log_json("DeepSeek调用失败", {"purpose": "全局语义分段", "error": str(exc)})
             proposed = []
         index_by_id = {chunk["id"]: index for index, chunk in enumerate(chunks)}
         used: set[str] = set()
@@ -529,22 +580,110 @@ class RealVideoAnalyzer:
         return merged
 
     @staticmethod
-    def _analysis(title: str, language: str, chunks: list[dict], asr: list[dict], ocr: list[dict], video_profile: dict) -> dict:
+    def _segment_view(chunk: dict) -> dict:
+        return {
+            "id": chunk["id"], "title": chunk["title"], "summary": chunk["summary"],
+            "start_time": chunk["start"], "end_time": chunk["end"],
+            "subtitle": chunk["asr_text"], "ocr_text": chunk["ocr_text"],
+            "vlm_text": chunk.get("vlm_text", ""), "tags": chunk.get("tags", []),
+            "sufficiency": chunk.get("sufficiency_after_vlm", {}),
+        }
+
+    def _fallback_chapters(self, chunks: list[dict]) -> list[dict]:
+        """Deterministic fallback used only when chapter summarization is unavailable."""
+        if not chunks:
+            return []
+        chapter_count = min(self.chapter_max_count, max(1, len(chunks) // 2))
+        base_size, larger_groups = divmod(len(chunks), chapter_count)
+        chapters = []
+        offset = 0
+        for chapter_index in range(chapter_count):
+            group_size = base_size + (1 if chapter_index < larger_groups else 0)
+            group = chunks[offset:offset + group_size]
+            offset += group_size
+            summary = _public_summary("；".join(chunk.get("summary", "") for chunk in group))
+            chapters.append({
+                "id": f"chapter-{len(chapters) + 1}",
+                "title": group[0].get("title") or f"章节 {len(chapters) + 1}",
+                "summary": summary or f"本章包含 {len(group)} 个语义片段。",
+                "start_time": group[0]["start"], "end_time": group[-1]["end"],
+                "segment_ids": [chunk["id"] for chunk in group],
+                "segments": [self._segment_view(chunk) for chunk in group],
+                "generated_by": "local_fallback",
+            })
+        return chapters
+
+    def _summarize_chapters(self, title: str, chunks: list[dict], video_profile: dict) -> list[dict]:
+        """Use one LLM call to group adjacent semantic segments into summarized chapters."""
+        if not chunks or not self.deepseek.enabled:
+            return self._fallback_chapters(chunks)
+        payload = [{
+            "id": chunk["id"], "start": chunk["start"], "end": chunk["end"],
+            "title": chunk.get("title", ""), "summary": chunk.get("summary", ""),
+            "tags": _public_tags(chunk.get("tags", [])),
+        } for chunk in chunks]
+        system = (
+            "你是专业的视频内容编排助手。请将按时间排序的语义片段归纳为章节。"
+            "章节只能包含时间上连续的片段；每个片段必须且只能出现一次；不得改变片段顺序。"
+            "章节标题和摘要只描述视频内容，不得提及OCR、ASR、VLM、识别过程、系统诊断或内部ID。"
+            "相邻且主题一致的片段应放在同一章节，每章可包含多个片段。只输出JSON对象。"
+        )
+        user = (
+            f"视频标题：{title}\n视频类型：{video_profile['video_type']}\n"
+            f"请划分为不超过 {self.chapter_max_count} 个章节。除非视频只有一个片段或主题明确独立，否则每章尽量包含2个以上片段。"
+            "返回 {\"chapters\":[{\"segment_ids\":[\"segment-1\",\"segment-2\"],\"title\":\"...\",\"summary\":\"...\"}]}。"
+            f"\n语义片段：{json.dumps(payload, ensure_ascii=False)}"
+        )
+        try:
+            proposed = self.deepseek.json_once(system, user, max_tokens=1800).get("chapters", [])
+        except Exception as exc:
+            _log_json("DeepSeek调用失败", {"purpose": "章节归纳", "error": str(exc)})
+            return self._fallback_chapters(chunks)
+
+        expected_ids = [chunk["id"] for chunk in chunks]
+        index_by_id = {chunk_id: index for index, chunk_id in enumerate(expected_ids)}
+        normalized: list[tuple[dict, list[str]]] = []
+        flattened: list[str] = []
+        if not isinstance(proposed, list) or not proposed or len(proposed) > self.chapter_max_count:
+            return self._fallback_chapters(chunks)
+        for item in proposed:
+            if not isinstance(item, dict):
+                return self._fallback_chapters(chunks)
+            segment_ids = [str(value) for value in item.get("segment_ids", [])]
+            if not segment_ids or any(value not in index_by_id for value in segment_ids):
+                return self._fallback_chapters(chunks)
+            indexes = [index_by_id[value] for value in segment_ids]
+            if indexes != list(range(indexes[0], indexes[0] + len(indexes))):
+                return self._fallback_chapters(chunks)
+            normalized.append((item, segment_ids))
+            flattened.extend(segment_ids)
+        if flattened != expected_ids:
+            return self._fallback_chapters(chunks)
+
+        chunk_by_id = {chunk["id"]: chunk for chunk in chunks}
+        chapters = []
+        for item, segment_ids in normalized:
+            group = [chunk_by_id[value] for value in segment_ids]
+            fallback_summary = "；".join(chunk.get("summary", "") for chunk in group)
+            summary = _public_summary(str(item.get("summary", ""))) or _public_summary(fallback_summary)
+            proposed_title = str(item.get("title", "")).strip()
+            if _SYSTEM_ISSUE_RE.search(proposed_title):
+                proposed_title = ""
+            chapters.append({
+                "id": f"chapter-{len(chapters) + 1}",
+                "title": proposed_title or group[0].get("title") or f"章节 {len(chapters) + 1}",
+                "summary": summary or f"本章包含 {len(group)} 个语义片段。",
+                "start_time": group[0]["start"], "end_time": group[-1]["end"],
+                "segment_ids": segment_ids,
+                "segments": [self._segment_view(chunk) for chunk in group],
+                "generated_by": "llm",
+            })
+        return chapters
+
+    @staticmethod
+    def _analysis(title: str, language: str, chunks: list[dict], chapters: list[dict], asr: list[dict], ocr: list[dict], video_profile: dict) -> dict:
         tag_counts = Counter(tag for chunk in chunks for tag in _public_tags(chunk.get("tags", [])))
         tags = [tag for tag, _ in tag_counts.most_common(8)]
-        chapters = []
-        for chapter_index in range(0, len(chunks), 5):
-            group = chunks[chapter_index:chapter_index + 5]
-            segments = [{
-                "id": chunk["id"], "title": chunk["title"], "summary": chunk["summary"],
-                "start_time": chunk["start"], "end_time": chunk["end"],
-                "subtitle": chunk["asr_text"], "ocr_text": chunk["ocr_text"], "vlm_text": chunk.get("vlm_text", ""), "tags": chunk.get("tags", []),
-                "sufficiency": chunk.get("sufficiency_after_vlm", {}),
-            } for chunk in group]
-            chapters.append({
-                "id": f"chapter-{len(chapters) + 1}", "title": group[0]["title"],
-                "start_time": group[0]["start"], "end_time": group[-1]["end"], "segments": segments,
-            })
         summary = _public_summary("；".join(chunk["summary"] for chunk in chunks[:3])) or f"《{title}》暂无足够内容生成摘要。"
         return {"summary": summary, "tags": tags, "chapters": chapters, **video_profile, "language": language, "asr_count": len(asr), "ocr_count": len(ocr), "vlm_count": sum(1 for chunk in chunks if chunk.get("vlm_status") == "used"), "mode": "real"}
 
@@ -564,6 +703,10 @@ class RealVideoAnalyzer:
         _write_json(work / "ocr.json", ocr)
         progress("classification", 77, "正在根据全量 ASR/OCR 判断视频类型")
         video_profile = self._classify_video_type(title, asr, ocr)
+        _log_json("视频分类", {
+            "video_id": video_id, "title": title, **video_profile,
+            "asr_segment_count": len(asr), "ocr_frame_count": len(ocr),
+        })
         _write_json(work / "video_profile.json", video_profile)
         progress("fusion", 78, "正在融合 ASR 与 OCR 时间轴")
         chunks = self._make_chunks(asr, ocr, duration)
@@ -571,7 +714,9 @@ class RealVideoAnalyzer:
         progress("semantic", 89, "DeepSeek 正在进行全局语义分段")
         chunks = self._enrich(title, chunks, video_profile)
         _write_json(work / "chunks.json", chunks)
-        analysis = self._analysis(title, language, chunks, asr, ocr, video_profile)
+        progress("chapters", 95, "DeepSeek 正在归纳章节结构")
+        chapters = self._summarize_chapters(title, chunks, video_profile)
+        analysis = self._analysis(title, language, chunks, chapters, asr, ocr, video_profile)
         _write_json(work / "analysis.json", analysis)
         progress("completed", 100, "真实解析完成")
         # Frames can be regenerated and consume significant space.
